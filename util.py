@@ -1,8 +1,6 @@
 from pandas._libs.tslibs.timedeltas import truediv_object_array
 import torch, torch.nn as nn, torch.nn.functional as F
 from torch.utils.data import IterableDataset, DataLoader, random_split
-# from transformers import Wav2Vec2Config
-# from transformers.models.wav2vec2.modeling_wav2vec2 import Wav2Vec2Encoder
 from pytubefix import YouTube, Search
 import jams, os, polars as pl
 import librosa, numpy as np, matplotlib.pyplot as plt
@@ -111,12 +109,12 @@ def chunk(a, size, step):
         return result
 
 SEQ_LEN = 1024
-SEQ_STEP = 512
+SEQ_STEP = 256
 
 class ChordDataset(IterableDataset):
     def __init__(self):
         df = pl.read_csv("choco/meta.csv")
-        self.songs = df.filter((pl.col("type") == "audio")).get_column('id')
+        self.songs = df.filter((pl.col("type") == "audio")).get_column('id')[:10]
         if os.path.exists("data.pickle"):
             with open('data.pickle', 'rb') as f:
                 self.cache = pickle.load(f)
@@ -145,44 +143,24 @@ class ChordDataset(IterableDataset):
 
 def collate_nested_tensor(batch):
     cols = list(zip(*batch))
-    lengths = torch.tensor([len(c) for c in cols[0]])
-    result = [pad_sequence(b, batch_first=True) for b in cols]
-    max_len = result[0].shape[1]
-    # attention_mask = torch.arange(max_len)[None, :] < lengths[:, None]
-    # result.append(attention_mask.long())
-    return result
-
-class Wav2VecRecog(nn.Module):
-    def __init__(self, hidden=512):
-        super().__init__()
-        self.hidden = hidden
-        self.proj = nn.Linear(12, hidden)
-        self.encoder = Wav2Vec2Encoder(Wav2Vec2Config(
-            num_attention_heads=4,
-            num_hidden_layers=3,
-            hidden_size=hidden,
-            intermediate_size=768,
-            _attn_implementation='sdpa'))
-        self.keys = nn.Linear(hidden, 12)
-        self.degs = nn.Linear(hidden, len(DEGS))
-    def forward(self, x, target_mask, input_mask):
-        y = self.encoder(
-            hidden_states=self.proj(x),
-            attention_mask=input_mask).last_hidden_state[target_mask]
-        return self.degs(y), self.keys(y)
+    return [pad_sequence(b, batch_first=True) for b in cols]
 
 def loss(degs, keys, deg_target, key_target):
     loss1 = F.binary_cross_entropy_with_logits(degs, deg_target.float())
     loss2 = F.cross_entropy(keys.view(-1, keys.shape[-1]), key_target)
     return loss1 + loss2
 
+HIDDEN_SIZE = 768
+
+# Usual diagnostics: weights, gradients, etc.
+
 class ConvReluLayer(nn.Module):
     def __init__(self):
         super().__init__()
-        self.norm = nn.LayerNorm((512, SEQ_LEN))
+        self.norm = nn.LayerNorm((HIDDEN_SIZE, SEQ_LEN))
         self.conv = nn.Conv1d(
-            in_channels=512,
-            out_channels=512,
+            in_channels=HIDDEN_SIZE,
+            out_channels=HIDDEN_SIZE,
             kernel_size=5,
             stride=1,
             padding=2)
@@ -192,15 +170,50 @@ class ConvReluLayer(nn.Module):
 class CNN(nn.Module):
     def __init__(self):
         super().__init__()
-        self.proj = nn.Linear(in_features=12, out_features=512)
-        self.keys = nn.Linear(in_features=512, out_features=12)
-        self.degs = nn.Linear(in_features=512, out_features=len(DEGS))
-        self.layers = nn.Sequential(*[ConvReluLayer() for _ in range(8)])
+        self.proj = nn.Linear(in_features=12, out_features=HIDDEN_SIZE)
+        self.keys = nn.Linear(in_features=HIDDEN_SIZE, out_features=12)
+        self.degs = nn.Linear(in_features=HIDDEN_SIZE, out_features=len(DEGS))
+        self.layers = nn.Sequential(*[ConvReluLayer() for _ in range(6)])
 
     def __call__(self, x, mask):
         x = self.proj(x).permute((0, 2, 1))
         x = self.layers(x).permute((0, 2, 1))
         return self.degs(x[mask]), self.keys(x[mask])
+
+def log_gradients(model, writer, step):
+    total_norm = 0
+    for name, param in model.named_parameters():
+        writer.add_histogram(f'values/{name}', param, step)
+        if param.grad is not None:
+            writer.add_histogram(f'gradients/{name}', param.grad, step)
+            param_norm = param.grad.data.norm(2)
+            writer.add_scalar(f'gradient_norms/{name}', param_norm, step)
+            total_norm += param_norm.item() ** 2
+    total_norm = total_norm ** (1. / 2)
+    writer.add_scalar('gradient_norms/total', total_norm, step)
+
+# TODO: how do we calculate the AOC?
+
+def log_accuracy(model, dl, writer, step):
+    model.eval()
+    with torch.no_grad():
+        key_total = 0.0
+        deg_tpr = 0.0
+        deg_tnr = 0.0
+        total = 0.0
+        for batch in dl:
+            batch = [b.cuda() for b in batch]
+            x, key_targets, deg_targets, mask = batch
+            degs, keys = model(x, mask)
+            key_total += (keys.argmax(dim=-1) == key_targets[mask]).float().mean()
+            deg_tpr += (degs[deg_targets[mask] == 1] > 0).float().mean()
+            deg_tnr += (degs[deg_targets[mask] == 0] < 0).float().mean()
+            total += x.shape[0]
+        writer.add_scalar('key_accuracy', key_total / total, step)
+        writer.add_scalar('deg_tpr', deg_tpr / total, step)
+        writer.add_scalar('deg_tnr', deg_tnr / total, step)
+
+# TODO: test this accuracy function.
 
 def train():
     writer = SummaryWriter('runs/baseline')
@@ -209,12 +222,13 @@ def train():
     model = CNN().cuda()
     if os.path.exists("model.pth"):
         model.load_state_dict(torch.load('model.pth'))
-    optimizer = optim.AdamW(model.parameters(), lr=1e-4)
+    optimizer = optim.Adam(model.parameters(), lr=1e-3)
     dl = DataLoader(ds, batch_size=32, collate_fn=collate_nested_tensor)
     i = 0
-    for epoch in range(200):
-        print(f"Epoch {epoch}")
+    for epoch in range(1000):
+        # print(f"Epoch {epoch}")
         for batch in dl:
+            model.train()
             i += 1
             optimizer.zero_grad()
             batch = [b.cuda() for b in batch]
@@ -222,11 +236,16 @@ def train():
             degs, keys = model(x, out_mask)
             loss_val = loss(degs, keys, deg_targets[out_mask], key_targets[out_mask])
             loss_val.backward()
-            optimizer.step()
-            if i % 10 == 0:
+            if True: # i % 10 == 1:
                 print("Loss ", loss_val.item())
                 writer.add_scalar('loss', loss_val.item(), i)
-        torch.save(model.state_dict(), 'model.pth')
+                writer.add_histogram("deg_logits", degs, i)
+                writer.add_histogram("key_logits", keys, i)
+                log_gradients(model, writer, i)
+            optimizer.step()
+            if True: # i % 10 == 1:
+                log_accuracy(model, dl, writer, i)
+        # torch.save(model.state_dict(), 'model.pth')
 
 if __name__ == "__main__":
     train()
