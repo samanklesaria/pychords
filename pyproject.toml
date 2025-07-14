@@ -1,0 +1,19 @@
+[project]
+name = "pychords"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "harte-library>=0.4.5",
+    "ipykernel>=6.29.5",
+    "ipywidgets>=8.1.7",
+    "jams>=0.3.5",
+    "librosa>=0.11.0",
+    "music21>=8.3.0",
+    "notebook>=7.4.4",
+    "polars>=1.31.0",
+    "pytubefix>=9.3.0",
+    "tensorboardx>=2.6.4",
+    "torch>=2.7.1",
+]
