@@ -6,7 +6,7 @@ from os import path
 import os
 import numpy as np
 import torch
-from torch.utils.data import IterableDataset, random_split
+from torch.utils.data import Dataset, random_split
 from torch.nn.utils.rnn import pad_sequence
 
 DEGS = ["3", "b3", "5", "7", "b7"]
@@ -72,26 +72,18 @@ def tensor_data(id):
         mask[fs:fe] = 1
     return cqt, root_targets, deg_targets, mask
 
+# If we downsample by 0.5, what is the resulting shape?
+#
 def collate_nested_tensor(batch):
     cols = list(zip(*batch))
-    return [pad_sequence(b, batch_first=True) for b in cols]
+    return [pad_sequence(list(map(torch.from_numpy, b)), batch_first=True) for b in cols]
 
-SEQ_LEN = 1024
-SEQ_STEP = 1024
+class BillboardDataset(Dataset):
+    def __init__(self):
+        self.ids = [f for f in os.listdir(path.join(mcgill_path, "annotations/annotations/")) if not f.startswith('.')]
 
-def chunk(a):
-    if a.shape[0] <= SEQ_LEN:
-        return [a]
-    else:
-        result = list(a.unfold(0, SEQ_LEN, SEQ_STEP).transpose(1, -1))
-        last_chunk_end = SEQ_LEN + ((a.shape[0] - SEQ_LEN) // SEQ_STEP) * SEQ_STEP
-        result.append(a[last_chunk_end:])
-        return result
+    def __getitem__(self, idx):
+        return tensor_data(self.ids[idx])
 
-class BillboardDataset(IterableDataset):
-    def __iter__(self):
-        ids = os.listdir(path.join(mcgill_path, "annotations/annotations/"))[:10]
-        for id in ids:
-            data = tensor_data(id)
-            chunks = [chunk(torch.from_numpy(a)) for a in data]
-            yield from zip(*chunks)
+    def __len__(self):
+        return len(self.ids)
