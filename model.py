@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.utils.rnn import pad_sequence
+from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 from tensorboardX import SummaryWriter
 from torch.utils.data import DataLoader, random_split
@@ -9,53 +9,48 @@ from billboard_data import BillboardDataset, collate_nested_tensor, DEGS
 import os
 import shutil
 
-# Could increase num params
-# Could average features across larger window and decrease number of layers
-# Could use cyclic learning rate or fancier learning rate stuff.
+# TODO: alignment.
+# Also: when we save a model, should we save the optimizer state?
 
-HIDDEN_SIZE = 512
-FEAT_SIZE = 768
-
-class ConvLayer(nn.Module):
-    def __init__(self, scale):
+class WaveNet(nn.Module):
+    def __init__(self, channels=256, dilation_cycles=2, layers_per_cycle=6):
         super().__init__()
-        self.scale = scale
-        self.norm = nn.RMSNorm((HIDDEN_SIZE,))
-        self.conv = nn.Conv1d(
-            in_channels=HIDDEN_SIZE,
-            out_channels=HIDDEN_SIZE,
-            kernel_size=3,
-            stride=1,
-            padding=1)
-    def forward(self, x, y=None):
-        x2 = self.norm(x).permute((0, 2, 1))
-        x3 = self.conv(F.interpolate(x2, scale_factor=self.scale))
-        x4 = F.silu(x3.permute((0,2,1)))
-        if y is None: return x4
-        aligned = pad_sequence(
-            [x4.permute((1,0,2)), y.permute((1,0,2))], batch_first=True)
-        return aligned.sum(dim=0).permute((1,0,2))
+        self.input_conv = nn.Conv1d(12, channels, kernel_size=1)
 
-class CNN(nn.Module):
-    def __init__(self):
+        self.blocks = nn.ModuleList(
+            [ResidualBlock(channels, 2**i)
+             for _ in range(dilation_cycles) for i in range(layers_per_cycle)])
+
+        self.feat = nn.Sequential(
+            nn.ReLU(),
+            nn.Conv1d(channels, channels, kernel_size=1),
+            nn.ReLU()
+        )
+        self.keys = nn.Linear(in_features=channels, out_features=12)
+        self.degs = nn.Linear(in_features=channels, out_features=len(DEGS))
+
+    def forward(self, x, mask):
+        x = self.input_conv(x.permute(0, 2, 1))
+        skip_connections = []
+        for block in self.blocks:
+            x, skip = block(x)
+            skip_connections.append(skip)
+        features = self.feat(sum(skip_connections)).permute(0,2,1)[mask]
+        return self.degs(features), self.keys(features)
+
+class ResidualBlock(nn.Module):
+    def __init__(self, channels, dilation):
         super().__init__()
-        self.proj = nn.Linear(in_features=12, out_features=HIDDEN_SIZE)
-        self.keys = nn.Linear(in_features=FEAT_SIZE, out_features=12)
-        self.degs = nn.Linear(in_features=FEAT_SIZE, out_features=len(DEGS))
-        self.down = nn.ModuleList([ConvLayer(0.5) for _ in range(5)])
-        self.up = nn.ModuleList([ConvLayer(2) for _ in range(5)])
-        self.final = nn.Sequential(nn.RMSNorm((HIDDEN_SIZE,)), nn.Linear(HIDDEN_SIZE, FEAT_SIZE), nn.SiLU())
+        self.conv = nn.Conv1d(channels, channels, kernel_size=3,
+                                     dilation=dilation, padding=dilation)
+        self.norm = nn.RMSNorm(channels)
+        self.residual_conv = nn.Conv1d(channels, channels, kernel_size=1)
 
-    def __call__(self, x, mask):
-        x = self.proj(x)
-        ys = []
-        for l in self.down:
-            ys.append(x)
-            x = l(x)
-        for y, l in zip(reversed(ys), self.up):
-            x = l(x, y)
-        x = self.final(x)
-        return self.degs(x[mask]), self.keys(x[mask])
+    def forward(self, x):
+        nx = self.norm(x.permute(0, 2, 1)).permute(0, 2, 1)
+        z = F.silu(self.conv(nx))
+        residual = self.residual_conv(z)
+        return x + residual, residual
 
 def log_gradients(model, writer, step):
     total_norm = 0
@@ -95,20 +90,22 @@ def loss(degs, keys, deg_target, key_target):
     loss2 = F.cross_entropy(keys.view(-1, keys.shape[-1]), key_target)
     return loss1 + loss2
 
+EPOCHS = 20
+
 def train(run):
     shutil.rmtree(f'runs/{run}', ignore_errors=True)
     writer = SummaryWriter(f'runs/{run}')
     ds = BillboardDataset()
     train_ds, test_ds = random_split(ds, [len(ds) - 15, 15])
-    model = CNN().to("mps")
+    model = WaveNet().to("mps")
     if os.path.exists(f"{run}.pth"):
         model.load_state_dict(torch.load(f"{run}.pth"))
-    optimizer = optim.AdamW(model.parameters(), lr=1e-3)
+    optimizer = optim.AdamW(model.parameters(), lr=1e-2)
+    scheduler = CosineAnnealingLR(optimizer, T_max=EPOCHS)
     dl = DataLoader(train_ds, batch_size=16, collate_fn=collate_nested_tensor)
     test_dl = DataLoader(test_ds, batch_size=16, collate_fn=collate_nested_tensor)
     i = 0
-    print("EPOCHS ", len(dl))
-    for epoch in range(50):
+    for epoch in range(EPOCHS):
         for batch in dl:
             model.train()
             i += 1
@@ -128,7 +125,8 @@ def train(run):
             optimizer.step()
             if i % 10 == 5:
                 log_accuracy(model, test_dl, writer, i)
+        scheduler.step()
         torch.save(model.state_dict(), f'{run}.pth')
 
 if __name__ == "__main__":
-    train('rmsnorm')
+    train('wavenet')

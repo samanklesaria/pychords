@@ -11,18 +11,6 @@ from torch.nn.utils.rnn import pad_sequence
 
 DEGS = ["3", "b3", "5", "7", "b7"]
 
-# 16000
-
-# Why are we splitting?
-# Let's just use an ordinary dataset and not split it.
-# Also: what's our target sample rate and how does it compare to what we got?
-
-# Okay: the problem is that the window is too small. We could compute moving avgs
-# We could use a u-net to retain precision in timing information
-# We could smooth things.
-# Ideally we'd like a 5 second window at least.
-# 0.046439908999985846
-
 mcgill_path = kagglehub.dataset_download("jacobvs/mcgill-billboard") # 1300 examples
 
 filename = path.join(mcgill_path, 'annotations/annotations/0003/majmin7.lab')
