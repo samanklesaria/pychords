@@ -60,8 +60,6 @@ def tensor_data(id):
         mask[fs:fe] = 1
     return cqt, root_targets, deg_targets, mask
 
-# If we downsample by 0.5, what is the resulting shape?
-#
 def collate_nested_tensor(batch):
     cols = list(zip(*batch))
     return [pad_sequence(list(map(torch.from_numpy, b)), batch_first=True) for b in cols]

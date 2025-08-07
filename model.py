@@ -9,9 +9,6 @@ from billboard_data import BillboardDataset, collate_nested_tensor, DEGS
 import os
 import shutil
 
-# TODO: alignment.
-# Also: when we save a model, should we save the optimizer state?
-
 class WaveNet(nn.Module):
     def __init__(self, channels=256, dilation_cycles=2, layers_per_cycle=6):
         super().__init__()
@@ -98,10 +95,15 @@ def train(run):
     ds = BillboardDataset()
     train_ds, test_ds = random_split(ds, [len(ds) - 15, 15])
     model = WaveNet().to("mps")
-    if os.path.exists(f"{run}.pth"):
-        model.load_state_dict(torch.load(f"{run}.pth"))
     optimizer = optim.AdamW(model.parameters(), lr=1e-2)
     scheduler = CosineAnnealingLR(optimizer, T_max=EPOCHS)
+    if os.path.exists(f"{run}.checkpoint"):
+        checkpoint = torch.load(f"{run}.checkpoint")
+        model.load_state_dict(checkpoint['model_state_dict'])
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+    elif os.path.exists(f"{run}.pth"):
+        model.load_state_dict(torch.load(f"{run}.pth"))
     dl = DataLoader(train_ds, batch_size=16, collate_fn=collate_nested_tensor)
     test_dl = DataLoader(test_ds, batch_size=16, collate_fn=collate_nested_tensor)
     i = 0
@@ -126,7 +128,12 @@ def train(run):
             if i % 10 == 5:
                 log_accuracy(model, test_dl, writer, i)
         scheduler.step()
-        torch.save(model.state_dict(), f'{run}.pth')
+        torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict()
+                    }, f'{run}.checkpoint')
 
 if __name__ == "__main__":
     train('wavenet')
