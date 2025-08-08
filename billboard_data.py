@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import Dataset, random_split
 from torch.nn.utils.rnn import pad_sequence
 
-DEGS = ["3", "b3", "5", "7", "b7"]
+DEGS = ["3", "b3", "7", "b7"]
 
 mcgill_path = kagglehub.dataset_download("jacobvs/mcgill-billboard") # 1300 examples
 
@@ -42,14 +42,13 @@ def annotations(filename):
             if lab != 'N':
                 h = Harte(lab)
                 yield (float(start), float(end),
-                    pitch.Pitch(h.get_root()).pitchClass,
+                    pitch.Pitch(h.get_root()).pitchClass + 1,
                     noneset(h.unwrap_shorthand()))
 
 def tensor_data(id):
     cqt, frame_secs = features(path.join(mcgill_path, f"metadata/metadata/{id}/bothchroma.csv"))
     root_targets = np.zeros(cqt.shape[0], dtype=int)
     deg_targets = np.zeros((cqt.shape[0], len(DEGS)), dtype=bool)
-    mask = np.zeros(cqt.shape[0], dtype=bool)
     for row in annotations(path.join(mcgill_path, f"annotations/annotations/{id}/majmin7.lab")):
         if len(row) != 4: continue
         s, e, p, d = row
@@ -57,12 +56,12 @@ def tensor_data(id):
         fe = int(e // frame_secs)
         root_targets[fs:fe] = p
         deg_targets[fs:fe] = [(D in d) for D in DEGS]
-        mask[fs:fe] = 1
-    return cqt, root_targets, deg_targets, mask
+    return cqt, root_targets, deg_targets
 
 def collate_nested_tensor(batch):
     cols = list(zip(*batch))
-    return [pad_sequence(list(map(torch.from_numpy, b)), batch_first=True) for b in cols]
+    lengths = [torch.tensor([a.shape[0] for a in cols[0]])]
+    return [pad_sequence(list(map(torch.from_numpy, b)), batch_first=True) for b in cols] + lengths
 
 class BillboardDataset(Dataset):
     def __init__(self):
