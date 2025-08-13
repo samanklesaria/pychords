@@ -37,7 +37,7 @@ class WaveNet(nn.Module):
             nn.Conv1d(channels, channels, kernel_size=1),
             nn.ReLU()
         )
-        self.keys = nn.Linear(in_features=channels, out_features=13)
+        self.keys = nn.Linear(in_features=channels, out_features=12)
         self.degs = nn.Linear(in_features=channels, out_features=len(DEGS))
 
     def forward(self, x_NTC):
@@ -47,7 +47,9 @@ class WaveNet(nn.Module):
             x_NCT, skip_NCT = block(x_NCT)
             skip_connections.append(skip_NCT)
         features_NTC = einops.rearrange(self.feat(sum(skip_connections)), 'n c t -> n t c')
-        return self.degs(features_NTC), self.keys(features_NTC)
+        key_pred_NTK = self.keys(features_NTC)
+        key_pred_NTS = torch.cat([key_pred_NTK, torch.zeros_like(key_pred_NTK[:,:,:1])], dim=-1)
+        return self.degs(features_NTC), key_pred_NTS
 
 class ResidualBlock(nn.Module):
     def __init__(self, channels, dilation):
@@ -96,31 +98,18 @@ def log_aligned_accuracy(model, dl, writer, step):
         for batch in dl:
             batch = [b.to('mps') for b in batch]
             x_NTK, key_targets_NT, deg_targets_NTD, lengths_N = batch
-            # Create mask for valid (non-padded) positions
-            valid_mask_NT = torch.arange(x_NTK.size(1), device=lengths_N.device)[None, :] < lengths_N[:, None]
-            # Create mask for non-blank positions (where key_targets > 0)
-            nonblank_mask_NT = (key_targets_NT > 0) & valid_mask_NT
+            mask_NT = key_targets_NT > 0
             degs_NTD, keys_NTK = model(x_NTK)
 
-            # Extract predictions and targets for non-blank, valid positions
-            degs_BD = degs_NTD[nonblank_mask_NT]
-            deg_targets_BD = deg_targets_NTD[nonblank_mask_NT]
-
-            # Key accuracy calculation (only for valid positions)
-            key_predictions_A = keys_NTK[valid_mask_NT]
-            key_targets_A = key_targets_NT[valid_mask_NT]
-            key_correct += (key_predictions_A.argmax(dim=-1) == key_targets_A).float().sum()
+            # Key accuracy calculation
+            key_probs_AK = torch.softmax(keys_NTK[mask_NT], dim=-1)
+            key_targets_A = key_targets_NT[mask_NT]
+            key_correct = key_probs_AK[torch.arange(key_targets_A.size(0)), key_targets_A].sum().item()
             key_total += key_targets_A.numel()
 
-            # Key accuracy for non-blank positions only
-            key_predictions_nonblank = keys_NTK[nonblank_mask_NT]
-            key_targets_nonblank = key_targets_NT[nonblank_mask_NT]
-            if key_targets_nonblank.numel() > 0:  # Check if there are any non-blank positions
-                key_correct_nonblank += (key_predictions_nonblank.argmax(dim=-1) == key_targets_nonblank).float().sum()
-                key_total_nonblank += key_targets_nonblank.numel()
-
             # Degree accuracy calculations - convert logits to probabilities
-            deg_probs_BD = torch.sigmoid(degs_BD)
+            deg_probs_BD = torch.sigmoid(degs_NTD[mask_NT])
+            deg_targets_BD = deg_targets_NTD[mask_NT]
             deg_true_pos += (deg_probs_BD * deg_targets_BD.float()).sum(axis=0).cpu()
             deg_true_neg += ((1 - deg_probs_BD) * (~deg_targets_BD).float()).sum(axis=0).cpu()
             deg_total_pos += deg_targets_BD.float().sum(axis=0).cpu()
@@ -131,17 +120,12 @@ def log_aligned_accuracy(model, dl, writer, step):
         deg_tnr = deg_true_neg / (deg_total_neg + 1e-8)
 
         print("KEY ACCURACY:", key_correct / key_total)
-        print("KEY ACCURACY NONBLANK:", key_correct_nonblank / key_total_nonblank)
         print("DEG TPR:", deg_tpr)
         print("DEG TNR:", deg_tnr)
 
-
-        # writer.add_scalar('key_accuracy', key_correct / key_total, step)
-        # if key_total_nonblank > 0:
-        #     writer.add_scalar('key_accuracy_nonblank', key_correct_nonblank / key_total_nonblank, step)
-
-        # writer.add_scalars('deg_tpr', dict(zip(DEGS, deg_tpr)), step)
-        # writer.add_scalars('deg_tnr', dict(zip(DEGS, deg_tnr)), step)
+        writer.add_scalar('key_accuracy', key_correct / key_total, step)
+        writer.add_scalars('deg_tpr', dict(zip(DEGS, deg_tpr)), step)
+        writer.add_scalars('deg_tnr', dict(zip(DEGS, deg_tnr)), step)
 
 def aligned_loss(degs_BD, keys_AK, deg_target_BD, key_target_A):
     loss1 = F.binary_cross_entropy_with_logits(degs_BD, deg_target_BD.float())
@@ -175,7 +159,7 @@ def train_billboard(run):
     train_ds, test_ds = ds, ds
 
     model = WaveNet().to("mps")
-    optimizer = optim.AdamW(model.parameters(), lr=1e-2)
+    optimizer = optim.Adam(model.parameters(), lr=1e-2)
     scheduler = CosineAnnealingLR(optimizer, T_max=BB_EPOCHS)
     # if os.path.exists(f"{run}.checkpoint"):
     #     checkpoint = torch.load(f"{run}.checkpoint")
@@ -185,19 +169,17 @@ def train_billboard(run):
     dl = DataLoader(train_ds, batch_size=16, collate_fn=collate_nested_tensor)
     test_dl = DataLoader(test_ds, batch_size=16, collate_fn=collate_nested_tensor)
     i = 0
-    log_aligned_accuracy(model, test_dl, writer, i)
-    return
     for epoch in range(BB_EPOCHS):
         for batch in dl:
+            if i % 10 == 0:
+                log_aligned_accuracy(model, test_dl, writer, i)
             model.train()
-            i += 1
             optimizer.zero_grad()
             batch = [b.to('mps') for b in batch]
             x, key_targets, deg_targets, lengths_N = batch
-            deg_mask_NT = key_targets > 0
+            mask_NT = key_targets > 0
             degs_NTD, keys_NTK = model(x)
-            key_mask_NT = torch.arange(keys_NTK.size(1), device=lengths_N.device)[None, :] < lengths_N[:, None]
-            loss_val = aligned_loss(degs_NTD[deg_mask_NT], keys_NTK[key_mask_NT], deg_targets[deg_mask_NT], key_targets[key_mask_NT])
+            loss_val = aligned_loss(degs_NTD[mask_NT], keys_NTK[mask_NT], deg_targets[mask_NT], key_targets[mask_NT])
             loss_val.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             if True: # i % 10 == 1:
@@ -205,8 +187,8 @@ def train_billboard(run):
                 writer.add_scalar('loss', loss_val.item(), i)
                 log_gradients(model, writer, i)
             optimizer.step()
-            if i % 10 == 1:
-                log_aligned_accuracy(model, test_dl, writer, i)
+            i += 1
+
         scheduler.step()
         torch.save({
                     'epoch': epoch,
