@@ -65,7 +65,7 @@ def collate_nested_tensor(batch):
 
 class BillboardDataset(Dataset):
     def __init__(self):
-        self.ids = [f for f in os.listdir(path.join(mcgill_path, "annotations/annotations/")) if not f.startswith('.')]
+        self.ids = [f for f in os.listdir(path.join(mcgill_path, "annotations/annotations/")) if not f.startswith('.')][:16]
 
     def __getitem__(self, idx):
         return tensor_data(self.ids[idx])

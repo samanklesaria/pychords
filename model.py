@@ -11,6 +11,18 @@ import shutil
 import einops
 import pdb
 
+# Perhaps we need to re-weight the degrees due to the imbalance in the dataset?
+# {'3': tensor(0.6035), 'b3': tensor(0.1949), '7': tensor(0.0315), 'b7': tensor(0.1700)}
+# Let's try overfitting a small dataset.
+#
+# Let's print out the tpr and fpr before we train anything, just to confirm that they're
+# around 0.5.
+#
+# Initial values check out!
+
+# Perhaps the 'space' symbols are incorrect. Let's not predict these.
+# Instead, let's hard code the logit to 0.
+
 class WaveNet(nn.Module):
     def __init__(self, channels=256, dilation_cycles=2, layers_per_cycle=6):
         super().__init__()
@@ -61,7 +73,14 @@ def log_gradients(model, writer, step):
     total_norm = total_norm ** (1. / 2)
     writer.add_scalar('gradient_norms/total', total_norm, step)
 
-# TODO: separate the prediction of blanks from the predictions of other roots
+def deg_stats(dl):
+    counts = torch.zeros(len(DEGS))
+    for x_NTK, key_targets_NT, deg_targets_NTD, lengths_N in dl:
+        valid_mask_NT = torch.arange(x_NTK.size(1))[None, :] < lengths_N[:, None]
+        nonblank_mask_NT = (key_targets_NT > 0) & valid_mask_NT
+        deg_targets_BD = deg_targets_NTD[nonblank_mask_NT]
+        counts += deg_targets_BD.sum(axis=0)
+    return counts
 
 def log_aligned_accuracy(model, dl, writer, step):
     model.eval()
@@ -100,20 +119,29 @@ def log_aligned_accuracy(model, dl, writer, step):
                 key_correct_nonblank += (key_predictions_nonblank.argmax(dim=-1) == key_targets_nonblank).float().sum()
                 key_total_nonblank += key_targets_nonblank.numel()
 
-            # Degree accuracy calculations
-            deg_true_pos += ((degs_BD > 0) & deg_targets_BD).float().sum(axis=0).cpu()
-            deg_true_neg += ((degs_BD < 0) & (~deg_targets_BD)).float().sum(axis=0).cpu()
+            # Degree accuracy calculations - convert logits to probabilities
+            deg_probs_BD = torch.sigmoid(degs_BD)
+            deg_true_pos += (deg_probs_BD * deg_targets_BD.float()).sum(axis=0).cpu()
+            deg_true_neg += ((1 - deg_probs_BD) * (~deg_targets_BD).float()).sum(axis=0).cpu()
             deg_total_pos += deg_targets_BD.float().sum(axis=0).cpu()
             deg_total_neg += (~deg_targets_BD).float().sum(axis=0).cpu()
 
-        writer.add_scalar('key_accuracy', key_correct / key_total, step)
-        if key_total_nonblank > 0:
-            writer.add_scalar('key_accuracy_nonblank', key_correct_nonblank / key_total_nonblank, step)
-        # Calculate TPR and TNR correctly
+        # Calculate TPR and TNR
         deg_tpr = deg_true_pos / (deg_total_pos + 1e-8)  # Add small epsilon to avoid division by zero
         deg_tnr = deg_true_neg / (deg_total_neg + 1e-8)
-        writer.add_scalars('deg_tpr', dict(zip(DEGS, deg_tpr)), step)
-        writer.add_scalars('deg_tnr', dict(zip(DEGS, deg_tnr)), step)
+
+        print("KEY ACCURACY:", key_correct / key_total)
+        print("KEY ACCURACY NONBLANK:", key_correct_nonblank / key_total_nonblank)
+        print("DEG TPR:", deg_tpr)
+        print("DEG TNR:", deg_tnr)
+
+
+        # writer.add_scalar('key_accuracy', key_correct / key_total, step)
+        # if key_total_nonblank > 0:
+        #     writer.add_scalar('key_accuracy_nonblank', key_correct_nonblank / key_total_nonblank, step)
+
+        # writer.add_scalars('deg_tpr', dict(zip(DEGS, deg_tpr)), step)
+        # writer.add_scalars('deg_tnr', dict(zip(DEGS, deg_tnr)), step)
 
 def aligned_loss(degs_BD, keys_AK, deg_target_BD, key_target_A):
     loss1 = F.binary_cross_entropy_with_logits(degs_BD, deg_target_BD.float())
@@ -137,24 +165,28 @@ def unaligned_loss(self, degs_NTD, keys_NTK, deg_target_NSD, key_target_NS, inpu
             input_lengths_N, target_lengths_N)
         return loss1 + loss2
 
-BB_EPOCHS = 20
+BB_EPOCHS = 2000
 
 def train_billboard(run):
     shutil.rmtree(f'runs/{run}', ignore_errors=True)
     writer = SummaryWriter(f'runs/{run}')
     ds = BillboardDataset()
-    train_ds, test_ds = random_split(ds, [len(ds) - 15, 15])
+    # train_ds, test_ds = random_split(ds, [len(ds) - 15, 15])
+    train_ds, test_ds = ds, ds
+
     model = WaveNet().to("mps")
     optimizer = optim.AdamW(model.parameters(), lr=1e-2)
     scheduler = CosineAnnealingLR(optimizer, T_max=BB_EPOCHS)
-    if os.path.exists(f"{run}.checkpoint"):
-        checkpoint = torch.load(f"{run}.checkpoint")
-        model.load_state_dict(checkpoint['model_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+    # if os.path.exists(f"{run}.checkpoint"):
+    #     checkpoint = torch.load(f"{run}.checkpoint")
+    #     model.load_state_dict(checkpoint['model_state_dict'])
+    #     optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    #     scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
     dl = DataLoader(train_ds, batch_size=16, collate_fn=collate_nested_tensor)
     test_dl = DataLoader(test_ds, batch_size=16, collate_fn=collate_nested_tensor)
     i = 0
+    log_aligned_accuracy(model, test_dl, writer, i)
+    return
     for epoch in range(BB_EPOCHS):
         for batch in dl:
             model.train()
@@ -230,4 +262,8 @@ def train_nomicon(run):
                     }, f'{run}.checkpoint')
 
 if __name__ == "__main__":
-    train_billboard('wavenet_nomask')
+    # ds = BillboardDataset()
+    # dl = DataLoader(ds, batch_size=128, collate_fn=collate_nested_tensor)
+    # stats = deg_stats(dl)
+    # print(dict(zip(DEGS, stats / stats.sum())))
+    train_billboard('wavenet_nomask_overfit')
