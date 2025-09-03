@@ -5,20 +5,14 @@ from music21 import pitch
 from os import path
 import os
 import numpy as np
-import torch
 from torch.utils.data import Dataset, random_split
-from torch.nn.utils.rnn import pad_sequence
-
-DEGS = ["3", "b3", "7", "b7"]
+from data_util import DEGS, noneset, tensor_data, FRAME_SECS
 
 mcgill_path = kagglehub.dataset_download("jacobvs/mcgill-billboard") # 1300 examples
 
 filename = path.join(mcgill_path, 'annotations/annotations/0003/majmin7.lab')
 
 feat = path.join(mcgill_path, 'metadata/metadata/0003/bothchroma.csv')
-
-def noneset(a):
-    return set() if a is None else set(a)
 
 def features(filename):
     prev_offset = 0.0
@@ -32,7 +26,8 @@ def features(filename):
             frame_secs = offset - prev_offset
             prev_offset = offset
             chromas.append(chroma)
-    return np.stack(chromas, axis=0), frame_secs
+    assert abs(frame_secs - FRAME_SECS) <= 1e-4
+    return np.stack(chromas, axis=0)
 
 def annotations(filename):
     with open(filename) as tsv:
@@ -41,34 +36,20 @@ def annotations(filename):
             start, end, lab = row
             if lab != 'N':
                 h = Harte(lab)
-                yield (float(start), float(end),
-                    pitch.Pitch(h.get_root()).pitchClass + 1,
-                    noneset(h.unwrap_shorthand()))
+                if h.get_root():
+                    yield (float(start), float(end),
+                        pitch.Pitch(h.get_root()).pitchClass + 1,
+                        noneset(h.unwrap_shorthand()))
 
-def tensor_data(id):
-    cqt, frame_secs = features(path.join(mcgill_path, f"metadata/metadata/{id}/bothchroma.csv"))
-    root_targets = np.zeros(cqt.shape[0], dtype=int)
-    deg_targets = np.zeros((cqt.shape[0], len(DEGS)), dtype=bool)
-    for row in annotations(path.join(mcgill_path, f"annotations/annotations/{id}/majmin7.lab")):
-        if len(row) != 4: continue
-        s, e, p, d = row
-        fs = int(s // frame_secs)
-        fe = int(e // frame_secs)
-        root_targets[fs:fe] = p
-        deg_targets[fs:fe] = [(D in d) for D in DEGS]
-    return cqt, root_targets, deg_targets
-
-def collate_nested_tensor(batch):
-    cols = list(zip(*batch))
-    lengths = [torch.tensor([a.shape[0] for a in cols[0]])]
-    return [pad_sequence(list(map(torch.from_numpy, b)), batch_first=True) for b in cols] + lengths
 
 class BillboardDataset(Dataset):
     def __init__(self):
-        self.ids = [f for f in os.listdir(path.join(mcgill_path, "annotations/annotations/")) if not f.startswith('.')][:16]
+        self.ids = [f for f in os.listdir(path.join(mcgill_path, "annotations/annotations/")) if not f.startswith('.')]
 
     def __getitem__(self, idx):
-        return tensor_data(self.ids[idx])
+        id = self.ids[idx]
+        cqt_TC = features(path.join(mcgill_path, f"metadata/metadata/{id}/bothchroma.csv"))
+        return tensor_data(cqt_TC, annotations(path.join(mcgill_path, f"annotations/annotations/{id}/majmin7.lab")))
 
     def __len__(self):
         return len(self.ids)

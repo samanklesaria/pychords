@@ -5,23 +5,22 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader, random_split
-from billboard_data import BillboardDataset, collate_nested_tensor, DEGS
+from billboard_data import BillboardDataset
+from data_util import collate_nested_tensor, DEGS
 import os
 import shutil
 import einops
+from shapecheck import shapecheck
 import pdb
 
 # Perhaps we need to re-weight the degrees due to the imbalance in the dataset?
 # {'3': tensor(0.6035), 'b3': tensor(0.1949), '7': tensor(0.0315), 'b7': tensor(0.1700)}
-# Let's try overfitting a small dataset.
-#
-# Let's print out the tpr and fpr before we train anything, just to confirm that they're
-# around 0.5.
-#
-# Initial values check out!
 
-# Perhaps the 'space' symbols are incorrect. Let's not predict these.
-# Instead, let's hard code the logit to 0.
+# We can use the chord-corpus. It's not aligned exactly, but it's close.
+# We can break the songs into 10-second chunks and use the unaligned loss.
+#
+# Also: ensure that the pitch classes you're getting are really 1 to 12.
+
 
 class WaveNet(nn.Module):
     def __init__(self, channels=256, dilation_cycles=2, layers_per_cycle=6):
@@ -40,15 +39,16 @@ class WaveNet(nn.Module):
         self.keys = nn.Linear(in_features=channels, out_features=12)
         self.degs = nn.Linear(in_features=channels, out_features=len(DEGS))
 
-    def forward(self, x_NTC):
-        x_NCT = self.input_conv(einops.rearrange(x_NTC, 'n t c -> n c t'))
+    @shapecheck
+    def forward(self, x_NTK):
+        x_NCT = self.input_conv(einops.rearrange(x_NTK, 'n t k -> n k t'))
         skip_connections = []
         for block in self.blocks:
             x_NCT, skip_NCT = block(x_NCT)
             skip_connections.append(skip_NCT)
         features_NTC = einops.rearrange(self.feat(sum(skip_connections)), 'n c t -> n t c')
         key_pred_NTK = self.keys(features_NTC)
-        key_pred_NTS = torch.cat([key_pred_NTK, torch.zeros_like(key_pred_NTK[:,:,:1])], dim=-1)
+        key_pred_NTS = torch.cat([torch.zeros_like(key_pred_NTK[:,:,:1]), key_pred_NTK], dim=-1)
         return self.degs(features_NTC), key_pred_NTS
 
 class ResidualBlock(nn.Module):
@@ -59,6 +59,7 @@ class ResidualBlock(nn.Module):
         self.norm = nn.RMSNorm(channels)
         self.residual_conv = nn.Conv1d(channels, channels, kernel_size=1)
 
+    @shapecheck
     def forward(self, x_NCT):
         nx_NCT = self.norm(x_NCT.permute(0, 2, 1)).permute(0, 2, 1)
         z_NCT = F.silu(self.conv(nx_NCT))
@@ -75,6 +76,7 @@ def log_gradients(model, writer, step):
     total_norm = total_norm ** (1. / 2)
     writer.add_scalar('gradient_norms/total', total_norm, step)
 
+@shapecheck
 def deg_stats(dl):
     counts = torch.zeros(len(DEGS))
     for x_NTK, key_targets_NT, deg_targets_NTD, lengths_N in dl:
@@ -84,22 +86,21 @@ def deg_stats(dl):
         counts += deg_targets_BD.sum(axis=0)
     return counts
 
+@shapecheck
 def log_aligned_accuracy(model, dl, writer, step):
     model.eval()
     with torch.no_grad():
         key_correct = 0.0
         key_total = 0.0
-        key_correct_nonblank = 0.0
-        key_total_nonblank = 0.0
         deg_true_pos = torch.zeros(len(DEGS))
         deg_true_neg = torch.zeros(len(DEGS))
         deg_total_pos = torch.zeros(len(DEGS))
         deg_total_neg = torch.zeros(len(DEGS))
         for batch in dl:
             batch = [b.to('mps') for b in batch]
-            x_NTK, key_targets_NT, deg_targets_NTD, lengths_N = batch
+            x_NTC, key_targets_NT, deg_targets_NTD, lengths_N = batch
             mask_NT = key_targets_NT > 0
-            degs_NTD, keys_NTK = model(x_NTK)
+            degs_NTD, keys_NTK = model(x_NTC)
 
             # Key accuracy calculation
             key_probs_AK = torch.softmax(keys_NTK[mask_NT], dim=-1)
@@ -127,11 +128,14 @@ def log_aligned_accuracy(model, dl, writer, step):
         writer.add_scalars('deg_tpr', dict(zip(DEGS, deg_tpr)), step)
         writer.add_scalars('deg_tnr', dict(zip(DEGS, deg_tnr)), step)
 
-def aligned_loss(degs_BD, keys_AK, deg_target_BD, key_target_A):
-    loss1 = F.binary_cross_entropy_with_logits(degs_BD, deg_target_BD.float())
-    loss2 = F.cross_entropy(keys_AK, key_target_A)
+@shapecheck
+def aligned_loss(degs_BD, keys_BK, deg_target_BD, key_target_B):
+    mask_B = key_target_B > 0
+    loss1 = F.binary_cross_entropy_with_logits(degs_BD[mask_B], deg_target_BD[mask_B].float())
+    loss2 = F.cross_entropy(keys_BK, key_target_B)
     return loss1 + loss2
 
+@shapecheck
 def unaligned_loss(self, degs_NTD, keys_NTK, deg_target_NSD, key_target_NS, input_lengths_N, target_lengths_N):
         key_logprobs_NTK = F.log_softmax(keys_NTK, dim=-1)
         loss1 = F.ctc_loss(
@@ -149,17 +153,25 @@ def unaligned_loss(self, degs_NTD, keys_NTK, deg_target_NSD, key_target_NS, inpu
             input_lengths_N, target_lengths_N)
         return loss1 + loss2
 
-BB_EPOCHS = 2000
+BB_EPOCHS = 100
 
+@shapecheck
+def billboard_train_step(model, batch):
+    x_NTK,  key_targets_NT, deg_targets_NTD, lengths_N  = batch
+    mask_NT = torch.arange(x_NTK.size(1), device="mps")[None, :] < lengths_N[:, None]
+    degs_NTD, keys_NTC = model(x_NTK)
+    return aligned_loss(degs_NTD[mask_NT], keys_NTC[mask_NT], deg_targets_NTD[mask_NT], key_targets_NT[mask_NT])
+
+@shapecheck
 def train_billboard(run):
     shutil.rmtree(f'runs/{run}', ignore_errors=True)
     writer = SummaryWriter(f'runs/{run}')
     ds = BillboardDataset()
-    # train_ds, test_ds = random_split(ds, [len(ds) - 15, 15])
-    train_ds, test_ds = ds, ds
+    train_ds, test_ds = random_split(ds, [len(ds) - 16, 16])
+    # train_ds, test_ds = ds, ds
 
     model = WaveNet().to("mps")
-    optimizer = optim.Adam(model.parameters(), lr=1e-2)
+    optimizer = optim.AdamW(model.parameters(), lr=1e-2)
     scheduler = CosineAnnealingLR(optimizer, T_max=BB_EPOCHS)
     # if os.path.exists(f"{run}.checkpoint"):
     #     checkpoint = torch.load(f"{run}.checkpoint")
@@ -176,19 +188,14 @@ def train_billboard(run):
             model.train()
             optimizer.zero_grad()
             batch = [b.to('mps') for b in batch]
-            x, key_targets, deg_targets, lengths_N = batch
-            mask_NT = key_targets > 0
-            degs_NTD, keys_NTK = model(x)
-            loss_val = aligned_loss(degs_NTD[mask_NT], keys_NTK[mask_NT], deg_targets[mask_NT], key_targets[mask_NT])
+            loss_val = billboard_train_step(model, batch)
             loss_val.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            if True: # i % 10 == 1:
-                print("Loss ", loss_val.item())
-                writer.add_scalar('loss', loss_val.item(), i)
-                log_gradients(model, writer, i)
+            print("Loss ", loss_val.item())
+            writer.add_scalar('loss', loss_val.item(), i)
+            log_gradients(model, writer, i)
             optimizer.step()
             i += 1
-
         scheduler.step()
         torch.save({
                     'epoch': epoch,
@@ -244,8 +251,4 @@ def train_nomicon(run):
                     }, f'{run}.checkpoint')
 
 if __name__ == "__main__":
-    # ds = BillboardDataset()
-    # dl = DataLoader(ds, batch_size=128, collate_fn=collate_nested_tensor)
-    # stats = deg_stats(dl)
-    # print(dict(zip(DEGS, stats / stats.sum())))
-    train_billboard('wavenet_nomask_overfit')
+    train_billboard('consolidation')
